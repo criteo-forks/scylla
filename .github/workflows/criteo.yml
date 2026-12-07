@@ -7,6 +7,9 @@ on:
 env:
   BUILD_TYPE: Release
 
+permissions:
+  contents: write   # upload the packages to the release
+
 jobs:
   build:
     # The CMake configure and build commands are platform agnostic and should work equally
@@ -31,10 +34,10 @@ jobs:
           tools/java/build/redhat/RPMS/noarch/scylla-tools-*.rpm \
           tools/java/build/redhat/RPMS/noarch/scylla-tools-core-*.rpm \
           tools/cqlsh/build/redhat/RPMS/noarch/scylla-cqlsh-*.rpm
+    # The gh CLI is installed on GitHub-hosted runners. It is used instead of a
+    # third-party action, which the organization's Actions policy may not allow.
     - name: Release
-      uses: softprops/action-gh-release@v1
       if: startsWith(github.ref, 'refs/tags/')
-      with:
-        files: ./scylladb.tar.gz
+      run: gh release upload "${{ github.event.release.tag_name }}" ./scylladb.tar.gz --repo "${{ github.repository }}" --clobber
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ github.token }}
