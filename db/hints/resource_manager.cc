@@ -106,8 +106,13 @@ future<> space_watchdog::scan_one_ep_dir(fs::path path, manager& shard_manager, 
                     }
                     ++_files_count;
 
-                    return io_check(file_size, (dir / de.name.c_str()).c_str()).then([this] (uint64_t fsize) {
-                        _total_size += fsize;
+                    // Count the space allocated on disk rather than the file size: hint segments are sparse
+                    // files of hint_segment_size_in_mb, and the segment being written to is already accounted
+                    // for below by reserving hint_segment_size_in_mb for every endpoint manager.
+                    return io_check([name = (dir / de.name.c_str()).native()] {
+                        return file_stat(name);
+                    }).then([this] (stat_data sd) {
+                        _total_size += sd.allocated_size;
                     });
                 });
             }
@@ -160,7 +165,9 @@ void space_watchdog::on_timer() {
 
         // Adjust the quota to take into account the space we guarantee to every end point manager
         size_t adjusted_quota = 0;
-        size_t delta = boost::accumulate(per_device_limits.managers, 0, [] (size_t sum, manager& shard_manager) {
+        // The initial value must be a size_t: boost::accumulate sums in its type, and an int
+        // overflows at 64 endpoint managers of 32 MiB.
+        size_t delta = boost::accumulate(per_device_limits.managers, size_t{0}, [] (size_t sum, manager& shard_manager) {
             return sum + shard_manager.ep_managers_size() * resource_manager::hint_segment_size_in_mb * 1024 * 1024;
         });
         if (per_device_limits.max_shard_disk_space_size > delta) {
