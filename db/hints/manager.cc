@@ -206,6 +206,8 @@ future<> manager::start(shared_ptr<gms::gossiper> gossiper_ptr) {
     
     co_await compute_hints_dir_device_id();
     set_started();
+
+    _departed_eps_sweeper = sweep_departed_endpoints_loop();
 }
 
 future<> manager::stop() {
@@ -213,7 +215,12 @@ future<> manager::stop() {
 
     set_stopping();
 
-    return _draining_eps_gate.close().finally([this] {
+    _departed_eps_sweep_as.request_abort();
+    return std::exchange(_departed_eps_sweeper, make_ready_future<>()).handle_exception([] (std::exception_ptr eptr) {
+        manager_logger.warn("The sweep of departed endpoints failed: {}", eptr);
+    }).then([this] {
+        return _draining_eps_gate.close();
+    }).finally([this] {
         return parallel_for_each(_ep_managers | boost::adaptors::map_values, [] (hint_endpoint_manager& ep_man) {
             return ep_man.stop();
         }).finally([this] {
@@ -537,6 +544,79 @@ future<> manager::drain_for(endpoint_id endpoint) noexcept {
     }
 
     manager_logger.trace("drain_for: finished draining {}", endpoint);
+}
+
+bool manager::is_departed(endpoint_id ep, const locator::token_metadata& tm) const noexcept {
+    return !utils::fb_utilities::is_me(ep) && !local_gossiper().is_alive(ep) && !tm.is_normal_token_owner(ep);
+}
+
+future<> manager::sweep_departed_endpoints() {
+    // Create an endpoint manager for every hint directory without one, so that its hints are replayed
+    // and the directory is drained below if its endpoint has departed. This is what start() does,
+    // and change_host_filter() does it at runtime under the same lock.
+    {
+        const auto sem_unit = co_await seastar::get_units(_drain_lock, 1);
+        if (stopping() || draining_all()) {
+            co_return;
+        }
+
+        co_await lister::scan_dir(_hints_dir, lister::dir_entry_types::of<directory_entry_type::directory>(),
+                [this] (fs::path datadir, directory_entry de) {
+            const endpoint_id ep = endpoint_id{de.name};
+
+            if (_ep_managers.contains(ep) || !check_dc_for(ep)) {
+                return make_ready_future<>();
+            }
+
+            manager_logger.debug("Hint directory {} has no endpoint manager, creating one", (datadir / de.name.c_str()).native());
+            return get_ep_manager(ep).populate_segments_to_replay();
+        });
+    }
+
+    const auto tmptr = _proxy.get_token_metadata_ptr();
+    std::unordered_set<endpoint_id> departed_eps;
+    std::vector<endpoint_id> eps_to_drain;
+
+    for (const auto& [ep, _] : _ep_managers) {
+        if (is_departed(ep, *tmptr)) {
+            departed_eps.insert(ep);
+            if (_departed_eps.contains(ep)) {
+                eps_to_drain.push_back(ep);
+            }
+        }
+    }
+    _departed_eps = std::move(departed_eps);
+
+    for (const auto& ep : eps_to_drain) {
+        if (stopping() || draining_all()) {
+            co_return;
+        }
+        manager_logger.info("Draining hints of {} and removing its hint directory: it is neither alive nor a token owner", ep);
+        co_await drain_for(ep);
+        _departed_eps.erase(ep);
+    }
+}
+
+future<> manager::sweep_departed_endpoints_loop() {
+    while (!stopping()) {
+        try {
+            co_await seastar::sleep_abortable(DEPARTED_ENDPOINTS_SWEEP_PERIOD, _departed_eps_sweep_as);
+        } catch (const seastar::sleep_aborted&) {
+            co_return;
+        }
+
+        // Before replay is allowed, the node may not have joined the ring yet:
+        // the token metadata and the gossiper state cannot be trusted.
+        if (stopping() || draining_all() || !replay_allowed()) {
+            continue;
+        }
+
+        try {
+            co_await sweep_departed_endpoints();
+        } catch (...) {
+            manager_logger.warn("Failed to sweep the hint directories of departed endpoints: {}", std::current_exception());
+        }
+    }
 }
 
 void manager::update_backlog(size_t backlog, size_t max_backlog) {
