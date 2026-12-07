@@ -57,12 +57,13 @@ jobs:
           tools/java/build/redhat/RPMS/noarch/scylla-tools-*.rpm \
           tools/java/build/redhat/RPMS/noarch/scylla-tools-core-*.rpm \
           tools/cqlsh/build/redhat/RPMS/noarch/scylla-cqlsh-*.rpm
+    # The gh CLI is installed on GitHub-hosted runners. It is used instead of a
+    # third-party action, which the organization's Actions policy may not allow.
     - name: Publish the prerelease
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: ${{ steps.tag.outputs.name }}
-        target_commitish: ${{ github.event.pull_request.head.sha }}
-        name: ${{ steps.tag.outputs.name }}
-        prerelease: true
-        body: Release candidate built from #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}.
-        files: ./scylladb.tar.gz
+      run: |
+        gh release create "${{ steps.tag.outputs.name }}" ./scylladb.tar.gz \
+          --repo "${{ github.repository }}" \
+          --target "$SHA" \
+          --prerelease \
+          --title "${{ steps.tag.outputs.name }}" \
+          --notes "Release candidate built from #$PR at $SHA."
