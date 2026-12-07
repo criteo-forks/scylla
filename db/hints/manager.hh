@@ -100,6 +100,8 @@ public:
     // Non-const - can be modified with an error injection.
     static inline std::chrono::seconds hints_flush_period = std::chrono::seconds(10);
     static constexpr std::chrono::seconds HINT_FILE_WRITE_TIMEOUT = std::chrono::seconds(2);
+    // How often endpoint managers of departed endpoints are looked for (see sweep_departed_endpoints()).
+    static constexpr std::chrono::seconds DEPARTED_ENDPOINTS_SWEEP_PERIOD = std::chrono::seconds(60);
 private:
     static constexpr uint64_t MAX_SIZE_OF_HINTS_IN_PROGRESS = 10 * 1024 * 1024; // 10MB
 
@@ -124,6 +126,12 @@ private:
     seastar::metrics::metric_groups _metrics;
     std::unordered_set<endpoint_id> _eps_with_pending_hints;
     seastar::named_semaphore _drain_lock = {1, named_semaphore_exception_factory{"drain lock"}};
+
+    // Endpoints found departed by the previous sweep. An endpoint is released only when two
+    // consecutive sweeps find it departed.
+    std::unordered_set<endpoint_id> _departed_eps;
+    seastar::abort_source _departed_eps_sweep_as;
+    future<> _departed_eps_sweeper = make_ready_future<>();
 
 public:
     manager(service::storage_proxy& proxy, sstring hints_directory, host_filter filter,
@@ -289,6 +297,39 @@ public:
     void update_backlog(size_t backlog, size_t max_backlog);
 
 private:
+    /// \brief Check if \param ep has departed: it is not this node, it is not alive and it doesn't own tokens.
+    ///
+    /// This is the condition under which hint_sender considers that \param ep has left the ring and sends
+    /// its hints to the current replicas instead.
+    bool is_departed(endpoint_id ep, const locator::token_metadata& tm) const noexcept;
+
+    /// \brief Release the hint directories of endpoints which have departed without being removed
+    /// from the cluster, e.g. because a node got a new IP or was replaced.
+    ///
+    /// drain_for() is only called when a node is decommissioned or removed. Without this sweep, the hint
+    /// directory and endpoint manager of a departed endpoint would stay until the next restart, where
+    /// they would be created again.
+    ///
+    /// First, an endpoint manager is created for every hint directory without one (e.g. a directory kept
+    /// by release_departed_ep_manager() because it still held hints), so that its hints are replayed. Then,
+    /// release_departed_ep_manager() is called for every endpoint found departed by this sweep and the
+    /// previous one.
+    future<> sweep_departed_endpoints();
+
+    /// \brief Remove the hint directory and endpoint manager of the departed endpoint \param ep, once its
+    /// hints have been replayed.
+    ///
+    /// The hints of a departed endpoint are replayed to the current replicas by its sender, which retries the
+    /// hints it fails to send. Nothing is done while it still has hints to replay. drain_for() isn't used
+    /// because draining deletes the hint segments it fails to send, e.g. when a replica is down.
+    ///
+    /// Hint files are never deleted here: the endpoint manager is stopped without draining, which only
+    /// deletes empty segments, and the directory is only removed if it is empty.
+    future<> release_departed_ep_manager(endpoint_id ep);
+
+    /// \brief Run sweep_departed_endpoints() every DEPARTED_ENDPOINTS_SWEEP_PERIOD until stop() is called.
+    future<> sweep_departed_endpoints_loop();
+
     bool stopping() const noexcept {
         return _state.contains(state::stopping);
     }

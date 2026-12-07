@@ -115,6 +115,11 @@ public:
         return _hints_in_progress;
     }
 
+    /// \return true if the sender still has hint segments to replay.
+    bool has_segments_to_replay() const noexcept {
+        return _sender.have_segments();
+    }
+
     bool replay_allowed() const noexcept;
 
     bool can_hint() const noexcept {
