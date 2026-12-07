@@ -1,0 +1,68 @@
+name: build-release-candidate
+
+# Builds a release candidate from a pull request on demand: add the build-rc
+# label to the pull request. The label is removed when the build starts, add it
+# again to build a new release candidate.
+#
+# The release candidate is published as a GitHub prerelease, tagged
+# scylla-<version>+criteo-pr<number>.<short sha>, with the same scylladb.tar.gz
+# as the releases built by criteo.yml.
+
+on:
+  pull_request:
+    types: [labeled]
+    branches: ['v*-criteo']
+
+permissions:
+  contents: write        # create the prerelease and its tag
+  pull-requests: write   # remove the build-rc label
+
+# The label name is part of the group, so that adding another label to the pull
+# request doesn't cancel a build in progress.
+concurrency:
+  group: rc-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.event.label.name == 'build-rc'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+
+    steps:
+    - name: Remove the build-rc label
+      run: gh api -X DELETE "repos/${{ github.repository }}/issues/$PR/labels/build-rc"
+    - uses: actions/checkout@v4
+      with:
+        # Build the head of the pull request, not its merge commit with the base branch.
+        ref: ${{ github.event.pull_request.head.sha }}
+        submodules: recursive
+    - name: Compute the tag
+      id: tag
+      run: |
+        version=$(sed -n 's/^VERSION=//p' SCYLLA-VERSION-GEN)
+        echo "name=scylla-${version}+criteo-pr${PR}.${SHA::7}" >> "$GITHUB_OUTPUT"
+    - name: Configure
+      run: ./tools/toolchain/dbuild ./configure.py --mode=release
+    - name: Build packages
+      run: ./tools/toolchain/dbuild ninja dist-rpm
+    - name: Archive packages
+      run: |
+        tar -czvf ./scylladb.tar.gz build/dist/*/redhat/RPMS/x86_64/ \
+          tools/python3/build/redhat/RPMS/x86_64/scylla-python3-*.rpm \
+          tools/jmx/build/redhat/RPMS/noarch/scylla-jmx-*.rpm \
+          tools/java/build/redhat/RPMS/noarch/scylla-tools-*.rpm \
+          tools/java/build/redhat/RPMS/noarch/scylla-tools-core-*.rpm \
+          tools/cqlsh/build/redhat/RPMS/noarch/scylla-cqlsh-*.rpm
+    - name: Publish the prerelease
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.tag.outputs.name }}
+        target_commitish: ${{ github.event.pull_request.head.sha }}
+        name: ${{ steps.tag.outputs.name }}
+        prerelease: true
+        body: Release candidate built from #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}.
+        files: ./scylladb.tar.gz
